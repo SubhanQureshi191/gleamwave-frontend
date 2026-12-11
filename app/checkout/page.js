@@ -2,7 +2,10 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
+import { faTag, faTimes } from "@fortawesome/free-solid-svg-icons";
 import { API_URL } from "@/lib/config";
+import { validatePromo, PROMO_STORAGE_KEY } from "@/lib/promo";
 import Navbar from "../components/Navbar";
 import Sidebar from "../components/Sidebar";
 
@@ -40,8 +43,12 @@ export default function Checkout() {
   const [orderPendingApproval, setOrderPendingApproval] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  // ─── PROMO STATE ───
+  const [promoInput, setPromoInput] = useState("");
+  const [appliedPromo, setAppliedPromo] = useState(null); // { code, discount }
+  const [promoError, setPromoError] = useState("");
+
   // ─── ADVANCE PAYMENT STATE ───
-  // Keyed by cart item id → screenshot URL (once uploaded) or null.
   const [advanceScreenshots, setAdvanceScreenshots] = useState({});
   const [uploadingAdvance, setUploadingAdvance] = useState({});
 
@@ -63,7 +70,7 @@ export default function Checkout() {
   useEffect(() => {
     const token = localStorage.getItem("token");
     const userData = localStorage.getItem("user");
-    
+
     if (token && userData) {
       const userObj = JSON.parse(userData);
       setUser(userObj);
@@ -75,9 +82,22 @@ export default function Checkout() {
       }));
       fetchServerCart();
     } else {
-      // Guest user
       setUser(null);
       fetchLocalCart();
+    }
+
+    // ─── Restore applied promo from localStorage ───
+    try {
+      const saved = localStorage.getItem(PROMO_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.code) {
+          setAppliedPromo(parsed);
+          setPromoInput(parsed.code);
+        }
+      }
+    } catch (e) {
+      // ignore corrupt storage
     }
   }, []);
 
@@ -90,7 +110,7 @@ export default function Checkout() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to fetch cart");
-      
+
       setCartItems(data.items || []);
       const subtotalAmount = data.total || 0;
       setSubtotal(subtotalAmount);
@@ -106,7 +126,7 @@ export default function Checkout() {
   const fetchLocalCart = async () => {
     try {
       const localCart = JSON.parse(localStorage.getItem("guest_cart") || "[]");
-      
+
       if (localCart.length === 0) {
         setCartItems([]);
         setSubtotal(0);
@@ -149,9 +169,9 @@ export default function Checkout() {
 
       const validItems = itemsWithProducts.filter(item => item !== null);
       setCartItems(validItems);
-      
+
       const totalAmount = validItems.reduce(
-        (sum, item) => sum + (item.product?.price || 0) * item.quantity, 
+        (sum, item) => sum + (item.product?.price || 0) * item.quantity,
         0
       );
       setSubtotal(totalAmount);
@@ -183,6 +203,31 @@ export default function Checkout() {
     }
   };
 
+  // ─── PROMO APPLY / REMOVE ───
+  const handleApplyPromo = () => {
+    const { discount, error } = validatePromo(promoInput, subtotal);
+
+    if (error) {
+      setPromoError(error);
+      setAppliedPromo(null);
+      localStorage.removeItem(PROMO_STORAGE_KEY);
+      return;
+    }
+
+    const promoObj = { code: promoInput.trim().toUpperCase(), discount };
+    setPromoError("");
+    setAppliedPromo(promoObj);
+    localStorage.setItem(PROMO_STORAGE_KEY, JSON.stringify(promoObj));
+    showToast(`Promo code applied — you saved Rs. ${discount.toLocaleString()}`);
+  };
+
+  const handleRemovePromo = () => {
+    setAppliedPromo(null);
+    setPromoInput("");
+    setPromoError("");
+    localStorage.removeItem(PROMO_STORAGE_KEY);
+  };
+
   // ─── ADVANCE PAYMENT: which items need it, and are we ready to submit? ───
   const advanceRequiredItems = cartItems.filter((item) => item.product?.requires_advance);
   const totalAdvanceDue = advanceRequiredItems.reduce(
@@ -194,7 +239,6 @@ export default function Checkout() {
   );
   const anyAdvanceUploadInProgress = Object.values(uploadingAdvance).some(Boolean);
 
-  // ─── UPLOAD ONE OR MORE ADVANCE-PAYMENT SCREENSHOTS (appends to the list) ───
   const handleAdvanceScreenshotUpload = async (item, fileList) => {
     const files = Array.from(fileList || []);
     if (files.length === 0) return;
@@ -236,7 +280,6 @@ export default function Checkout() {
     }
   };
 
-  // ─── REMOVE ONE UPLOADED SCREENSHOT FROM THE LIST ───
   const handleRemoveAdvanceScreenshot = (item, urlToRemove) => {
     setAdvanceScreenshots((prev) => ({
       ...prev,
@@ -247,8 +290,7 @@ export default function Checkout() {
   // ─── PLACE ORDER ───
   const handlePlaceOrder = async (e) => {
     e.preventDefault();
-    
-    // Validate
+
     if (!formData.shipping_name || !formData.shipping_address || !formData.city) {
       showToast("Please fill in all required fields", "error");
       return;
@@ -276,7 +318,7 @@ export default function Checkout() {
         shipping_name: formData.shipping_name,
         shipping_phone: formData.shipping_phone,
         shipping_address: `${formData.shipping_address}, ${formData.city}`,
-        billing_address: formData.sameAsShipping 
+        billing_address: formData.sameAsShipping
           ? `${formData.shipping_address}, ${formData.city}`
           : formData.billing_address,
         payment_method: formData.payment_method,
@@ -284,12 +326,12 @@ export default function Checkout() {
         extra_note: formData.extra_note || "",
         city: formData.city,
         postalCode: formData.postalCode,
+        promo_code: appliedPromo?.code || null,
       };
 
       let res;
-      
+
       if (user) {
-        // ─── LOGGED IN USER ───
         const token = localStorage.getItem("token");
         res = await fetch(`${API_URL}/orders`, {
           method: "POST",
@@ -303,7 +345,6 @@ export default function Checkout() {
           }),
         });
       } else {
-        // ─── GUEST USER ───
         const guestOrderData = {
           ...orderData,
           guest_email: formData.email,
@@ -314,7 +355,7 @@ export default function Checkout() {
             advance_screenshot_urls: advanceScreenshots[item.id] || [],
           })),
         };
-        
+
         res = await fetch(`${API_URL}/guest/orders`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -323,7 +364,7 @@ export default function Checkout() {
       }
 
       const data = await res.json();
-      
+
       if (!res.ok) {
         throw new Error(data.error || "Failed to place order");
       }
@@ -340,15 +381,17 @@ export default function Checkout() {
           : "Order placed successfully! Confirmation email sent.",
         "success"
       );
-      
+
+      // ─── CLEAR PROMO (order ho gaya) ───
+      localStorage.removeItem(PROMO_STORAGE_KEY);
+
       // ─── CLEAR CART ───
       if (user) {
         await clearServerCart();
       } else {
         localStorage.removeItem("guest_cart");
       }
-      
-      // Redirect after 4 seconds
+
       setTimeout(() => {
         if (user) {
           router.push("/profile");
@@ -373,7 +416,7 @@ export default function Checkout() {
         headers: { Authorization: `Bearer ${token}` },
       });
       const cartData = await cartRes.json();
-      
+
       if (cartData.items && cartData.items.length > 0) {
         for (const item of cartData.items) {
           await fetch(`${API_URL}/cart/${item.id}`, {
@@ -398,7 +441,6 @@ export default function Checkout() {
     );
   }
 
-  // ─── EMPTY CART ───
   if (cartItems.length === 0 && !orderPlaced) {
     return (
       <div style={{
@@ -438,13 +480,16 @@ export default function Checkout() {
     );
   }
 
+  // ─── COMPUTED TOTALS ───
+  const discountAmount = appliedPromo ? appliedPromo.discount : 0;
+  const grandTotal = subtotal - discountAmount + DELIVERY_CHARGES;
+
   return (
     <div style={{
       backgroundColor: C.white, color: C.text,
       fontFamily: "'Georgia', 'Times New Roman', serif",
       minHeight: "100vh", paddingTop: "80px", overflowX: "clip",
     }}>
-      {/* ── TOAST ── */}
       {toast && (
         <div style={{
           position: "fixed", top: 24, right: 24, zIndex: 999,
@@ -457,7 +502,6 @@ export default function Checkout() {
         </div>
       )}
 
-      {/* ─── SUCCESS OVERLAY ─── */}
       {orderPlaced && (
         <div style={{
           position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.6)",
@@ -496,20 +540,16 @@ export default function Checkout() {
         </div>
       )}
 
-      {/* ─── SIDEBAR ── */}
       <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
-      {/* ─── NAVBAR ── */}
       <Navbar
         activePage="checkout"
         onMenuClick={() => setSidebarOpen(true)}
         onLoginClick={() => router.push("/")}
       />
 
-      {/* ─── CHECKOUT CONTENT ─── */}
       <div style={{ maxWidth: 1100, margin: "0 auto", padding: "40px 24px" }}>
-        
-        {/* ─── GUEST INDICATOR ─── */}
+
         {!user && (
           <div style={{
             backgroundColor: C.goldPale,
@@ -542,7 +582,7 @@ export default function Checkout() {
         <div style={{
           display: "grid", gridTemplateColumns: "minmax(0, 1fr) 380px", gap: 40,
         }} className="checkout-grid">
-          
+
           {/* ─── LEFT: FORM ─── */}
           <div style={{ minWidth: 0 }}>
             <form onSubmit={handlePlaceOrder}>
@@ -802,7 +842,6 @@ export default function Checkout() {
                             )}
                           </div>
 
-                          {/* ─── THUMBNAILS: view + delete ─── */}
                           {screenshotUrls.length > 0 && (
                             <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
                               {screenshotUrls.map((url, idx) => (
@@ -1073,6 +1112,31 @@ export default function Checkout() {
                   Rs. {DELIVERY_CHARGES.toLocaleString()}
                 </span>
               </div>
+
+              {/* ─── DISCOUNT ROW ─── */}
+              {appliedPromo && (
+                <div style={{
+                  display: "flex", justifyContent: "space-between", alignItems: "center",
+                  padding: "8px 0", fontSize: 14, color: C.success, fontWeight: 600,
+                }}>
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    Discount ({appliedPromo.code})
+                    <button
+                      type="button"
+                      onClick={handleRemovePromo}
+                      aria-label="Remove promo code"
+                      style={{
+                        background: "transparent", border: "none", cursor: "pointer",
+                        color: C.error, padding: 0, display: "flex", alignItems: "center",
+                      }}
+                    >
+                      <FontAwesomeIcon icon={faTimes} style={{ fontSize: 11 }} />
+                    </button>
+                  </span>
+                  <span>- Rs. {discountAmount.toLocaleString()}</span>
+                </div>
+              )}
+
               {totalAdvanceDue > 0 && (
                 <div style={{
                   display: "flex", justifyContent: "space-between",
@@ -1084,14 +1148,105 @@ export default function Checkout() {
                   </span>
                 </div>
               )}
+
               <div style={{
                 display: "flex", justifyContent: "space-between",
                 padding: "16px 0 8px", fontSize: 22, fontWeight: 700,
                 color: C.maroonDark, borderTop: `2px solid ${C.goldPale}`,
               }}>
                 <span>Total</span>
-                <span style={{ color: C.maroon }}>Rs. {total.toLocaleString()}</span>
+                <span style={{ color: C.maroon }}>Rs. {grandTotal.toLocaleString()}</span>
               </div>
+            </div>
+
+            {/* ─── PROMO CODE INPUT ─── */}
+            <div style={{ marginTop: 16, paddingTop: 16, borderTop: `1px solid ${C.goldPale}` }}>
+              <label style={{
+                fontSize: 12, fontWeight: 600, color: C.textMid,
+                display: "block", marginBottom: 6,
+                textTransform: "uppercase", letterSpacing: "0.05em",
+              }}>
+                <FontAwesomeIcon icon={faTag} style={{ marginRight: 6, fontSize: 11 }} />
+                Promo Code
+              </label>
+
+              {appliedPromo ? (
+                <div style={{
+                  display: "flex", justifyContent: "space-between", alignItems: "center",
+                  padding: "10px 14px", borderRadius: 10,
+                  backgroundColor: "#D1FAE5", border: `2px solid ${C.success}`,
+                  fontSize: 13, color: C.success, fontWeight: 600,
+                }}>
+                  <span>
+                    <FontAwesomeIcon icon={faTag} style={{ marginRight: 6 }} />
+                    {appliedPromo.code} applied
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleRemovePromo}
+                    style={{
+                      background: "transparent", border: "none", cursor: "pointer",
+                      color: C.error, fontSize: 12, textDecoration: "underline",
+                      fontFamily: "inherit",
+                    }}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    type="text"
+                    value={promoInput}
+                    onChange={(e) => {
+                      setPromoInput(e.target.value.toUpperCase());
+                      setPromoError("");
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleApplyPromo();
+                      }
+                    }}
+                    placeholder="e.g. AK10"
+                    style={{
+                      flex: 1, minWidth: 0, padding: "10px 14px",
+                      borderRadius: 10, border: `2px solid ${C.goldPale}`,
+                      fontSize: 13, fontFamily: "inherit", outline: "none",
+                      backgroundColor: C.white, textTransform: "uppercase",
+                    }}
+                    onFocus={(e) => (e.target.style.borderColor = C.maroon)}
+                    onBlur={(e) => (e.target.style.borderColor = C.goldPale)}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyPromo}
+                    disabled={!promoInput.trim()}
+                    style={{
+                      padding: "10px 18px", borderRadius: 10,
+                      border: "none",
+                      backgroundColor: promoInput.trim() ? C.maroon : C.textLight,
+                      color: C.goldLight, fontSize: 13, fontWeight: 600,
+                      cursor: promoInput.trim() ? "pointer" : "not-allowed",
+                      fontFamily: "inherit",
+                    }}
+                  >
+                    Apply
+                  </button>
+                </div>
+              )}
+
+              {promoError && (
+                <p style={{ color: C.error, fontSize: 12, marginTop: 6, margin: "6px 0 0" }}>
+                  {promoError}
+                </p>
+              )}
+
+              {!appliedPromo && !promoError && (
+                <p style={{ color: C.textLight, fontSize: 11, marginTop: 6, margin: "6px 0 0" }}>
+                  Enter <strong>AK10</strong> for 10% off on orders above Rs. 500
+                </p>
+              )}
             </div>
 
             <Link href="/cart" style={{
